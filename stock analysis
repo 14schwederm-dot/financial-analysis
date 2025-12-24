@@ -1,0 +1,269 @@
+import sys
+import importlib
+import pandas as pd
+import numpy as np
+import os
+import glob
+import sklearn
+import subprocess, sys
+import importlib
+import matplotlib.pyplot as plt
+
+# ingest CSVs from the "raw data" folder and combine into df_all
+folder = data_folder if 'data_folder' in globals() else 'raw data'
+
+# find CSV files in the folder
+files = glob.glob(os.path.join(folder, '*.csv'))
+
+# fallback to provided csv_files list if glob found nothing
+if not files and 'csv_files' in globals():
+    files = [f for f in csv_files if os.path.exists(f)]
+
+dfs = []
+for fp in sorted(files):
+    try:
+        df_tmp = pd.read_csv(fp)
+    except Exception as e:
+        print(f"Skipping {fp!r}: read error: {e}")
+        continue
+
+    # derive ticker from filename (characters before the first space)
+    bn = os.path.basename(fp)
+    ticker = bn.split(' ')[0] if ' ' in bn else os.path.splitext(bn)[0]
+    df_tmp['ticker'] = ticker
+
+    dfs.append(df_tmp)
+
+# combine
+if dfs:
+    df_all = pd.concat(dfs, ignore_index=True)
+else:
+    df_all = pd.DataFrame()
+
+# format Date column as YYYY-MM-DD (coerce errors)
+if 'Date' in df_all.columns and not df_all['Date'].empty:
+    df_all['Date'] = pd.to_datetime(df_all['Date'], errors='coerce').dt.strftime('%Y-%m-%d')
+
+print(f"Loaded {len(df_all):,} rows from {len(dfs)} files into df_all")
+df_all.head(10)
+
+
+# compute rolling trendline values for each ticker in df_all
+records = []
+for tk in sorted(df_all['ticker'].unique()):
+    df_t = df_all[df_all['ticker'] == tk].copy()
+    if len(df_t) < 3:
+        continue
+    # ensure Date is datetime and data sorted ascending by date (oldest first)
+    df_t['Date'] = pd.to_datetime(df_t['Date'])
+    df_t.sort_values('Date', inplace=True, ignore_index=True)
+
+    working = df_t
+    while len(working) >= 3:
+        x = working['Date'].map(pd.Timestamp.toordinal).to_numpy()
+        y = working['Close'].astype(float).to_numpy()
+
+        slope, intercept = np.polyfit(x, y, 1)
+        x_end = x[-1]
+        trend_at_end = slope * x_end + intercept
+
+        records.append({
+            'ticker': tk,
+            'start_date': working['Date'].iloc[0],
+            'end_date': working['Date'].iloc[-1],
+            'n_points': len(working),
+            'slope': float(slope),
+            'intercept': float(intercept),
+            'trend_at_end': float(trend_at_end)
+        })
+
+        if len(working) == 3:
+            break
+
+        working = working.iloc[1:].reset_index(drop=True)
+
+# create dataframe of trends for all tickers
+df_trends = pd.DataFrame.from_records(records)
+
+df_trends.head(10)
+
+# join most recent Close per ticker into df_trends and compute Diff = trend_at_end - Close
+df_trends_with_close = df_trends.copy()
+
+# ensure df_all.Date is datetime
+if not np.issubdtype(df_all['Date'].dtype, np.datetime64):
+    df_all['Date'] = pd.to_datetime(df_all['Date'], errors='coerce')
+
+# get the index of the most recent date per ticker and extract that Close
+latest_idx = df_all.groupby('ticker')['Date'].idxmax()
+latest_close = df_all.loc[latest_idx, ['ticker', 'Close']].reset_index(drop=True)
+
+# merge (adds a 'Close' column containing the most recent close for each ticker)
+df_trends_with_close = df_trends_with_close.merge(latest_close, on='ticker', how='left')
+
+# compute Diff = trend_at_end - Close
+df_trends_with_close['Diff'] = df_trends_with_close['trend_at_end'] - df_trends_with_close['Close']
+
+# show result
+df_trends_with_close.head()
+
+df_trends_avg_with_diff = (
+    df_trends_with_close
+    .groupby('ticker', as_index=False)
+    .agg(avg_trend_at_end=('trend_at_end', 'mean'),
+         avg_diff=('Diff', 'mean'))
+)
+
+# ensure df_all.Date is datetime (won't re-import pandas)
+if not np.issubdtype(df_all['Date'].dtype, np.datetime64):
+    df_all['Date'] = pd.to_datetime(df_all['Date'], errors='coerce')
+
+# get the most recent Close for each ticker
+latest_idx = df_all.groupby('ticker')['Date'].idxmax()
+latest_close = (
+    df_all.loc[latest_idx, ['ticker', 'Close']]
+    .rename(columns={'Close': 'latest_close'})
+    .reset_index(drop=True)
+)
+
+# join averages with latest close into a new dataframe
+df_trends_avg_latest = df_trends_avg_with_diff.merge(latest_close, on='ticker', how='left')
+df_trends_avg_latest['diff'] = df_trends_avg_with_diff['avg_trend_at_end'] - df_trends_avg_latest['latest_close']
+
+# show result
+df_trends_avg_latest.head()
+
+# keep only the requested columns and overwrite df_trends_avg_latest
+df_trends_avg_latest = df_trends_avg_latest[['ticker', 'avg_trend_at_end', 'latest_close', 'diff']].copy()
+
+# export to CSV in the current working directory
+out_fp = 'df_trends_avg_latest.csv'
+df_trends_avg_latest.to_csv(out_fp, index=False)
+
+print(f'Wrote {len(df_trends_avg_latest):,} rows to {out_fp}')
+
+# load "Dividend Stocks.csv" from the "dividend yields" folder into a new dataframe df_dividend_stocks
+folder = 'dividend yields'
+target_name = 'Dividend Stocks.csv'
+fp = os.path.join(folder, target_name)
+
+if not os.path.exists(fp):
+    # try to find a matching CSV in the folder (case-insensitive / partial match)
+    matches = glob.glob(os.path.join(folder, '*.csv'))
+    match = None
+    for m in matches:
+        bn = os.path.basename(m).lower()
+        if 'dividend stocks' in bn:
+            match = m
+            break
+    if match is None and matches:
+        match = matches[0]
+    if match is None:
+        print(f"No CSV found in folder {folder!r}; df_dividend_stocks will be empty.")
+        df_dividend_stocks = pd.DataFrame()
+    else:
+        fp = match
+        df_dividend_stocks = pd.read_csv(fp)
+else:
+    df_dividend_stocks = pd.read_csv(fp)
+
+print(f"Loaded {len(df_dividend_stocks):,} rows from: {fp}")
+df_dividend_stocks.head()
+
+# join dividend YIELD into df_trends_avg_latest
+df_trends_avg_latest = df_trends_avg_latest.merge(
+    df_dividend_stocks[['TICKER', 'YIELD']],
+    left_on='ticker',
+    right_on='TICKER',
+    how='left'
+)
+
+# rename and create numeric percentage column
+df_trends_avg_latest.rename(columns={'YIELD': 'dividend_yield'}, inplace=True)
+df_trends_avg_latest['dividend_yield_pct'] = (
+    pd.to_numeric(df_trends_avg_latest['dividend_yield'].str.rstrip('%'), errors='coerce') / 100
+)
+
+# drop the duplicate TICKER column
+df_trends_avg_latest.drop(columns=['TICKER'], inplace=True)
+
+# inspect result
+df_trends_avg_latest.head()
+
+# compute requested columns for each ticker in df_trends_avg_latest
+if 'df_trends_avg_latest' not in globals():
+    df_trends_avg_latest = pd.DataFrame()
+
+# ensure numeric columns
+df_trends_avg_latest['latest_close'] = pd.to_numeric(df_trends_avg_latest.get('latest_close'), errors='coerce')
+df_trends_avg_latest['dividend_yield_pct'] = pd.to_numeric(df_trends_avg_latest.get('dividend_yield_pct'), errors='coerce')
+df_trends_avg_latest['diff'] = pd.to_numeric(df_trends_avg_latest.get('diff'), errors='coerce')
+
+# dividend payout = latest_close * dividend_yield_pct
+df_trends_avg_latest['dividend_payout'] = df_trends_avg_latest['latest_close'] * df_trends_avg_latest['dividend_yield_pct']
+
+# per_thousand = 1000 / latest_close (avoid division by zero)
+df_trends_avg_latest['per_thousand'] = np.where(
+    df_trends_avg_latest['latest_close'] > 0,
+    1000.0 / df_trends_avg_latest['latest_close'],
+    np.nan
+)
+
+# score = (dividend_payout * per_thousand) + (diff * per_thousand)
+df_trends_avg_latest['score'] = (
+    df_trends_avg_latest['dividend_payout'] * df_trends_avg_latest['per_thousand']
+    + (df_trends_avg_latest['diff']/2) * df_trends_avg_latest['per_thousand']
+)
+
+df_trends_avg_latest.head()
+
+# write df_trends_avg_latest to CSV in current working directory
+if 'df_trends_avg_latest' in globals():
+    out_fp = 'df_trends_avg_latest.csv'
+    df_trends_avg_latest.to_csv(out_fp, index=False)
+    print(f'Wrote {len(df_trends_avg_latest):,} rows to {out_fp}')
+else:
+    print("df_trends_avg_latest not found; nothing written.")
+
+    
+
+# ensure we have a Series to fall back on
+if 'avg_trend' not in globals():
+    if 'df_trends_avg' in globals():
+        avg_trend = df_trends_avg.set_index('ticker')['avg_trend_at_end']
+    else:
+        avg_trend = pd.Series(dtype=float)
+
+tickers = sorted(df_all['ticker'].unique())
+
+for tk in tickers:
+    df_t = df_all[df_all['ticker'] == tk].sort_values('Date')
+    if df_t.empty:
+        continue
+
+    # get avg_trend_at_end from df_trends_avg_latest (fallback to avg_trend Series)
+    avg = None
+    if 'df_trends_avg_latest' in globals():
+        row = df_trends_avg_latest.loc[df_trends_avg_latest['ticker'] == tk]
+        if not row.empty:
+            avg = float(row['avg_trend_at_end'].iloc[0])
+
+    if avg is None and tk in avg_trend.index:
+        avg = float(avg_trend.loc[tk])
+
+    if avg is None:
+        # no average available for this ticker
+        continue
+
+    fig, ax = plt.subplots(figsize=(10, 4))
+    ax.plot(df_t['Date'], df_t['Close'], label=f'{tk} Close', color='tab:blue')
+    ax.axhline(avg, color='tab:red', linestyle='--', label=f'avg_trend_at_end = {avg:.2f}')
+    ax.set_title(f'{tk} Close and avg_trend_at_end')
+    ax.set_xlabel('Date')
+    ax.set_ylabel('Close')
+    ax.legend()
+    ax.grid(True)
+    fig.tight_layout()
+    plt.show()
+
+    
